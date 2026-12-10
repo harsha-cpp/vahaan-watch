@@ -39,7 +39,9 @@ function toMatchEventUploadRequest(
 ): MatchEventUploadRequest {
   return {
     externalEventId: matchEvent.externalEventId,
-    detectionId: matchEvent.detectionId,
+    ...(matchEvent.detectionExternalEventId
+      ? { detectionExternalEventId: matchEvent.detectionExternalEventId }
+      : { detectionId: null }),
     hitlistEntryId: matchEvent.hitlistEntryId,
     alertStatus: matchEvent.alertStatus,
     note: matchEvent.note,
@@ -90,17 +92,14 @@ export class OutboxFlusher {
 
     const now = new Date().toISOString();
 
-    const matchEvents = this.db.getRetryableMatchEvents(
-      matchEventBatchSize,
-      now,
-    );
-    for (const matchEvent of matchEvents) {
-      await this.syncMatchEvent(matchEvent, summary);
-    }
-
     const detections = this.db.getRetryableDetections(detectionBatchSize, now);
     for (const detection of detections) {
       await this.syncDetection(detection, summary);
+    }
+
+    const matchEvents = this.db.getRetryableMatchEvents(matchEventBatchSize, now);
+    for (const matchEvent of matchEvents) {
+      await this.syncMatchEvent(matchEvent, summary);
     }
 
     if (

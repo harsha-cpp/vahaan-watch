@@ -136,6 +136,7 @@ export interface PendingMatchEvent {
   id: string;
   externalEventId: string;
   detectionId: string | null;
+  detectionExternalEventId?: string | null;
   hitlistEntryId: string | null;
   alertStatus: AlertStatus;
   note: string | null;
@@ -282,6 +283,7 @@ export interface DetectionUploadRequest {
 export interface MatchEventUploadRequest {
   externalEventId: string;
   detectionId?: string | null;
+  detectionExternalEventId?: string;
   hitlistEntryId?: string | null;
   alertStatus?: AlertStatus;
   note?: string | null;

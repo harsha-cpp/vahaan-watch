@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import type { AppBindings } from "../types.js";
 import { prisma } from "../lib/prisma.js";
@@ -10,6 +10,11 @@ import { findEligibleHitlistEntries } from "../lib/hitlist-matching.js";
 
 export const ingestRoutes = new Hono<AppBindings>();
 const logger = createLogger("ingest");
+
+function matchIdentity(detectionId: string, hitlistEntryId: string): string {
+  const hash = createHash("sha256").update(JSON.stringify([detectionId, hitlistEntryId])).digest("hex");
+  return `server-match-${hash}`;
+}
 
 async function wakeOutbox(): Promise<void> {
   try {
@@ -85,7 +90,7 @@ ingestRoutes.post("/api/ingest/detections", async (c) => {
 
     const serverMatchEvents = [];
     for (const entry of matchingEntries) {
-      const matchExternalId = `server-match-${randomUUID()}`;
+      const matchExternalId = matchIdentity(detection.id, entry.id);
       const matchEvent = await tx.matchEvent.create({
         data: {
           externalEventId: matchExternalId,
@@ -161,24 +166,41 @@ ingestRoutes.post("/api/ingest/match-events", async (c) => {
     return fail(c, 400, "externalEventId is required.");
   }
 
-  const detectionId = typeof body.detectionId === "string" ? body.detectionId : null;
+  const parentId = typeof body.detectionId === "string" ? body.detectionId : null;
+  const parentExternalId = typeof body.detectionExternalEventId === "string" ? body.detectionExternalEventId : null;
+  const hitlistEntryId = typeof body.hitlistEntryId === "string" ? body.hitlistEntryId : null;
 
   const result = await prisma.$transaction(async (tx) => {
-    if (detectionId !== null) {
+    let detectionId = parentId;
+    if (parentId !== null || parentExternalId !== null) {
       const detection = await tx.detection.findFirst({
-        where: { id: detectionId, workstationId },
+        where: {
+          workstationId,
+          ...(parentId !== null ? { id: parentId } : {}),
+          ...(parentExternalId !== null ? { externalEventId: parentExternalId } : {}),
+        },
         select: { id: true },
       });
       if (!detection) return null;
+      detectionId = detection.id;
     }
 
+    let canonicalId = externalEventId;
+    if (detectionId && hitlistEntryId) {
+      const existing = await tx.matchEvent.findFirst({
+        where: { detectionId, hitlistEntryId, workstationId },
+        orderBy: { createdAt: "asc" },
+      });
+      if (existing) return { event: existing, created: false };
+      canonicalId = matchIdentity(detectionId, hitlistEntryId);
+    }
     const inserted = await tx.matchEvent.createMany({
       skipDuplicates: true,
       data: {
-        externalEventId,
+        externalEventId: canonicalId,
         detectionId,
         workstationId,
-        hitlistEntryId: typeof body.hitlistEntryId === "string" ? body.hitlistEntryId : null,
+        hitlistEntryId,
         alertStatus:
           body.alertStatus === "ACKNOWLEDGED" ||
           body.alertStatus === "ESCALATED" ||
@@ -189,7 +211,7 @@ ingestRoutes.post("/api/ingest/match-events", async (c) => {
         note: typeof body.note === "string" ? body.note : null,
       },
     });
-    const event = await tx.matchEvent.findUniqueOrThrow({ where: { externalEventId } });
+    const event = await tx.matchEvent.findUniqueOrThrow({ where: { externalEventId: canonicalId } });
     if (!inserted.count) return { event, created: false };
 
     await tx.outboxJob.create({
@@ -197,7 +219,7 @@ ingestRoutes.post("/api/ingest/match-events", async (c) => {
         topic: "match-event.created",
         aggregateType: "match_event",
         aggregateId: event.id,
-        payload: body,
+        payload: { ...body, detectionId },
       },
     });
     await writeAuditLog({

@@ -30,6 +30,14 @@ export class DbClient {
     this.db.close();
   }
 
+  public enqueueScan(detection: PendingDetection, matches: PendingMatchEvent[]): void {
+    const enqueue = this.db.transaction(() => {
+      this.insertDetection(detection);
+      for (const match of matches) this.insertMatchEvent(match);
+    });
+    enqueue();
+  }
+
   public insertDetection(detection: PendingDetection): void {
     this.db
       .prepare(
@@ -190,12 +198,14 @@ export class DbClient {
     return this.db
       .prepare(
         `
-          SELECT *
-          FROM pending_match_events
-          WHERE synced = 0
-            AND failed = 0
-            AND (nextRetryAt IS NULL OR nextRetryAt <= ?)
-          ORDER BY createdAt ASC
+          SELECT m.*, d.externalEventId AS detectionExternalEventId
+          FROM pending_match_events m
+          LEFT JOIN pending_detections d ON d.id = m.detectionId
+          WHERE m.synced = 0
+            AND m.failed = 0
+            AND (m.nextRetryAt IS NULL OR m.nextRetryAt <= ?)
+            AND (m.detectionId IS NULL OR d.synced = 1)
+          ORDER BY m.createdAt ASC
           LIMIT ?
         `,
       )

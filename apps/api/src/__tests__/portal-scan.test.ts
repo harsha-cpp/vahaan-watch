@@ -205,6 +205,7 @@ describe("device ingest retries", () => {
     });
     const detectionExternalId = `${deviceId}-detection`;
     const matchExternalId = `${deviceId}-match`;
+    await prisma.hitlistAssignment.create({ data: { hitlistId, workstationId: workstation.id } });
 
     async function submitTwice(path: string, body: object) {
       const responses = await Promise.all([
@@ -221,22 +222,40 @@ describe("device ingest retries", () => {
       const detectionId = await submitTwice("/api/ingest/detections", {
         externalEventId: detectionExternalId,
         occurredAt: new Date().toISOString(),
-        plate: "RETRYNOHIT",
+        plate: "TEST123",
       });
+      const centralMatch = await prisma.matchEvent.findFirstOrThrow({ where: { detectionId } });
+      const linkedMatch = await req("POST", "/api/ingest/match-events", {
+        externalEventId: `${deviceId}-edge-match`,
+        detectionExternalEventId: detectionExternalId,
+        hitlistEntryId: centralMatch.hitlistEntryId,
+      }, undefined, issued.rawToken);
+      expect(linkedMatch.status).toBe(200);
+      expect((await linkedMatch.json()).data.id).toBe(centralMatch.id);
+      expect(await prisma.matchEvent.count({ where: { detectionId } })).toBe(1);
+
       const matchId = await submitTwice("/api/ingest/match-events", {
         externalEventId: matchExternalId,
-        detectionId,
       });
       const jobs = await prisma.outboxJob.findMany({
-        where: { aggregateId: { in: [detectionId, matchId] } },
+        where: { aggregateId: { in: [detectionId, centralMatch.id, matchId] } },
         select: { topic: true },
       });
-      expect(jobs.map((job) => job.topic).sort()).toEqual(["detection.created", "match-event.created"]);
+      expect(jobs.map((job) => job.topic).sort()).toEqual([
+        "detection.created",
+        "match-event.created",
+        "match-event.created",
+      ]);
     } finally {
+      const matches = await prisma.matchEvent.findMany({
+        where: { workstationId: workstation.id },
+        select: { id: true },
+      });
       await prisma.outboxJob.deleteMany({
-        where: { OR: [detectionExternalId, matchExternalId].map((externalEventId) => ({
-          payload: { path: ["externalEventId"], equals: externalEventId },
-        })) },
+        where: { OR: [
+          { aggregateId: { in: matches.map((match) => match.id) } },
+          { payload: { path: ["externalEventId"], equals: detectionExternalId } },
+        ] },
       });
       await prisma.auditLog.deleteMany({ where: { actorDeviceId: deviceId } });
       await prisma.workstation.delete({ where: { id: workstation.id } });

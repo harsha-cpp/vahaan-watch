@@ -179,7 +179,7 @@ export function buildDetectionArtifacts(params: {
     ? params.match.entries.map((entry) => ({
         id: randomUUID(),
         externalEventId: randomUUID(),
-        detectionId: null,
+        detectionId,
         hitlistEntryId: entry.id,
         alertStatus: "PENDING" as const,
         note: entry.reasonSummary,
@@ -535,11 +535,7 @@ export async function main(): Promise<void> {
       category: extraFields?.category,
     });
 
-    db.insertDetection(artifacts.pendingDetection);
-
-    for (const pendingMatchEvent of artifacts.pendingMatchEvents) {
-      db.insertMatchEvent(pendingMatchEvent);
-    }
+    db.enqueueScan(artifacts.pendingDetection, artifacts.pendingMatchEvents);
 
     tabletBridge.broadcast({
       type: "detection",

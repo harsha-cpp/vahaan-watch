@@ -85,7 +85,10 @@ describe("buildDetectionArtifacts", () => {
     expect(artifacts.pendingDetection.model).toBe("Innova");
     expect(artifacts.pendingDetection.color).toBe("White");
     expect(artifacts.pendingMatchEvents).toHaveLength(2);
-    expect(artifacts.pendingMatchEvents.every((event) => event.detectionId === null)).toBe(true);
+    expect(artifacts.pendingMatchEvents.map((event) => event.detectionId)).toEqual([
+      artifacts.pendingDetection.id,
+      artifacts.pendingDetection.id,
+    ]);
     expect(artifacts.alerts).toHaveLength(2);
     expect(artifacts.alerts[0]?.detectionId).toBe(artifacts.pendingDetection.id);
     expect(artifacts.alerts[0]?.vehicleDescription).toBe("White Toyota Innova");

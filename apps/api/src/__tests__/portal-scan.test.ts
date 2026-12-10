@@ -144,6 +144,41 @@ describe("workstation access", () => {
     expect((await req("PUT", "/api/workstations/missing", {}, adminCookie)).status).toBe(404);
   });
 
+  it("rotates browser tokens without revoking the agent or tablet pairing", async () => {
+    const password = "test-workstation-password";
+    const deviceId = `test-auth-${issueDeviceToken().tokenHash.slice(0, 12)}`;
+    const workstation = await prisma.workstation.create({
+      data: {
+        deviceId,
+        address: deviceId,
+        passwordHash: await bcrypt.hash(password, 4),
+        name: "Test Workstation",
+        tokens: {
+          create: ["auth", "bootstrap", "tablet-pair"].map((label) => ({
+            label,
+            tokenHash: issueDeviceToken().tokenHash,
+            deviceType: "WORKSTATION",
+          })),
+        },
+      },
+      include: { tokens: true },
+    });
+
+    try {
+      const response = await req("POST", "/api/workstations/auth", { address: deviceId, password });
+      expect(response.status).toBe(200);
+      const active = await prisma.deviceToken.findMany({
+        where: { workstationId: workstation.id, revokedAt: null },
+      });
+      expect(active.map(({ label }) => label).sort()).toEqual(["auth", "bootstrap", "tablet-pair"]);
+      for (const token of workstation.tokens) {
+        expect(active.some(({ id }) => id === token.id)).toBe(token.label !== "auth");
+      }
+    } finally {
+      await prisma.workstation.delete({ where: { id: workstation.id } });
+    }
+  });
+
   it("limits device reads to its workstation and reserves details for operators", async () => {
     const issued = issueDeviceToken();
     const deviceId = `test-workstation-${issued.tokenHash.slice(0, 12)}`;

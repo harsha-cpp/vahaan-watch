@@ -190,24 +190,24 @@ workstationRoutes.post("/api/workstations/auth", async (c) => {
   const valid = await bcrypt.compare(password, ws.passwordHash);
   if (!valid) return fail(c, 401, "Invalid credentials.");
 
-  await prisma.workstation.update({
-    where: { id: ws.id },
-    data: { status: "ACTIVE" },
-  });
-
-  await prisma.deviceToken.updateMany({
-    where: { workstationId: ws.id, revokedAt: null },
-    data: { revokedAt: new Date() },
-  });
-
   const issued = issueDeviceToken();
-  await prisma.deviceToken.create({
-    data: {
-      tokenHash: issued.tokenHash,
-      label: "auth",
-      deviceType: "WORKSTATION",
-      workstationId: ws.id,
-    },
+  await prisma.$transaction(async (tx) => {
+    await tx.workstation.update({
+      where: { id: ws.id },
+      data: { status: "ACTIVE" },
+    });
+    await tx.deviceToken.updateMany({
+      where: { workstationId: ws.id, label: "auth", revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+    await tx.deviceToken.create({
+      data: {
+        tokenHash: issued.tokenHash,
+        label: "auth",
+        deviceType: "WORKSTATION",
+        workstationId: ws.id,
+      },
+    });
   });
 
   return ok(c, {

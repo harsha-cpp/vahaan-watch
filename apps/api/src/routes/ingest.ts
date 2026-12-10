@@ -5,8 +5,18 @@ import { prisma } from "../lib/prisma.js";
 import { fail, ok } from "../utils/json.js";
 import { parseOptionalDateInput } from "../utils/date.js";
 import { writeAuditLog } from "../lib/audit.js";
+import { createLogger } from "../lib/logger.js";
 
 export const ingestRoutes = new Hono<AppBindings>();
+const logger = createLogger("ingest");
+
+async function wakeOutbox(): Promise<void> {
+  try {
+    await prisma.$executeRaw`SELECT pg_notify('outbox_new_job', 'trigger')`;
+  } catch (error) {
+    logger.warn({ err: error }, "outbox notification failed; polling will retry");
+  }
+}
 
 ingestRoutes.post("/api/ingest/detections", async (c) => {
   const device = c.get("device");
@@ -16,7 +26,8 @@ ingestRoutes.post("/api/ingest/detections", async (c) => {
   const plate = typeof body.plate === "string" ? body.plate.trim() : "";
   const occurredAt = parseOptionalDateInput(body.occurredAt);
 
-  if (!device?.token.workstationId) {
+  const workstationId = device?.token.workstationId;
+  if (!workstationId) {
     return fail(c, 400, "Detection ingest requires a workstation token.");
   }
 
@@ -38,129 +49,111 @@ ingestRoutes.post("/api/ingest/detections", async (c) => {
     );
   }
 
-  const existing = await prisma.detection.findUnique({
-    where: { externalEventId },
-  });
-  if (existing) {
-    return ok(c, existing);
-  }
-
-  const detection = await prisma.detection.create({
-    data: {
-      externalEventId,
-      workstationId: device.token.workstationId,
-      hitlistId: typeof body.hitlistId === "string" ? body.hitlistId : null,
-      occurredAt,
-      plate,
-      country: typeof body.country === "string" ? body.country : null,
-      make: typeof body.make === "string" ? body.make : null,
-      model: typeof body.model === "string" ? body.model : null,
-      color: typeof body.color === "string" ? body.color : null,
-      category: typeof body.category === "string" ? body.category : null,
-      confidence: typeof body.confidence === "number" ? body.confidence : null,
-      snapshotUrl:
-        typeof body.snapshotUrl === "string" ? body.snapshotUrl : null,
-      rawPayload: body,
-    },
-  });
-
-  await prisma.outboxJob.create({
-    data: {
-      topic: "detection.created",
-      aggregateType: "detection",
-      aggregateId: detection.id,
-      payload: body,
-    },
-  });
-
-  const matchingEntries = await prisma.hitlistEntry.findMany({
-    where: {
-      plateNormalized: normalizedPlate,
-      status: "active",
-      hitlistVersion: {
-        hitlist: { status: "ACTIVE" },
-      },
-    },
-    select: {
-      id: true,
-      plateOriginal: true,
-      priority: true,
-      reasonSummary: true,
-      caseReference: true,
-      sourceAgency: true,
-    },
-  });
-
-  const existingMatchEntryIds = new Set(
-    (
-      await prisma.matchEvent.findMany({
-        where: { detectionId: detection.id },
-        select: { hitlistEntryId: true },
-      })
-    ).map((m) => m.hitlistEntryId),
-  );
-
-  const serverMatchEvents = [];
-
-  for (const entry of matchingEntries) {
-    if (existingMatchEntryIds.has(entry.id)) continue;
-
-    const matchExternalId = `server-match-${randomUUID()}`;
-    const matchEvent = await prisma.matchEvent.create({
+  const result = await prisma.$transaction(async (tx) => {
+    const inserted = await tx.detection.createMany({
+      skipDuplicates: true,
       data: {
-        externalEventId: matchExternalId,
-        detectionId: detection.id,
-        workstationId: device.token.workstationId,
-        hitlistEntryId: entry.id,
-        alertStatus: "PENDING",
+        externalEventId,
+        workstationId,
+        hitlistId: typeof body.hitlistId === "string" ? body.hitlistId : null,
+        occurredAt,
+        plate,
+        country: typeof body.country === "string" ? body.country : null,
+        make: typeof body.make === "string" ? body.make : null,
+        model: typeof body.model === "string" ? body.model : null,
+        color: typeof body.color === "string" ? body.color : null,
+        category: typeof body.category === "string" ? body.category : null,
+        confidence: typeof body.confidence === "number" ? body.confidence : null,
+        snapshotUrl: typeof body.snapshotUrl === "string" ? body.snapshotUrl : null,
+        rawPayload: body,
+      },
+    });
+    const detection = await tx.detection.findUniqueOrThrow({ where: { externalEventId } });
+    if (!inserted.count) return { detection, created: false } as const;
+
+    await tx.outboxJob.create({
+      data: {
+        topic: "detection.created",
+        aggregateType: "detection",
+        aggregateId: detection.id,
+        payload: body,
       },
     });
 
-    await prisma.outboxJob.create({
-      data: {
-        topic: "match-event.created",
-        aggregateType: "match_event",
-        aggregateId: matchEvent.id,
-        payload: {
+    const matchingEntries = await tx.hitlistEntry.findMany({
+      where: {
+        plateNormalized: normalizedPlate,
+        status: "active",
+        hitlistVersion: { hitlist: { status: "ACTIVE" } },
+      },
+      select: {
+        id: true,
+        plateOriginal: true,
+        priority: true,
+        reasonSummary: true,
+        caseReference: true,
+        sourceAgency: true,
+      },
+    });
+
+    const serverMatchEvents = [];
+    for (const entry of matchingEntries) {
+      const matchExternalId = `server-match-${randomUUID()}`;
+      const matchEvent = await tx.matchEvent.create({
+        data: {
           externalEventId: matchExternalId,
           detectionId: detection.id,
-          plate,
+          workstationId,
           hitlistEntryId: entry.id,
-          priority: entry.priority,
-          reasonSummary: entry.reasonSummary,
+          alertStatus: "PENDING",
         },
-      },
-    });
+      });
 
-    serverMatchEvents.push({
-      id: matchEvent.id,
-      alertStatus: matchEvent.alertStatus,
-      hitlistEntry: entry,
-    });
-  }
+      await tx.outboxJob.create({
+        data: {
+          topic: "match-event.created",
+          aggregateType: "match_event",
+          aggregateId: matchEvent.id,
+          payload: {
+            externalEventId: matchExternalId,
+            detectionId: detection.id,
+            plate,
+            hitlistEntryId: entry.id,
+            priority: entry.priority,
+            reasonSummary: entry.reasonSummary,
+          },
+        },
+      });
 
-  if (serverMatchEvents.length > 0 || matchingEntries.length > 0) {
-    await prisma.$executeRaw`SELECT pg_notify('outbox_new_job', 'trigger')`;
-  }
+      serverMatchEvents.push({
+        id: matchEvent.id,
+        alertStatus: matchEvent.alertStatus,
+        hitlistEntry: entry,
+      });
+    }
 
-  await writeAuditLog({
-    actorDevice: device,
-    action: "detection.ingested",
-    entityType: "detection",
-    entityId: detection.id,
-    metadata: {
-      externalEventId,
-      plate,
-      serverMatchCount: serverMatchEvents.length,
-    },
+    await writeAuditLog({
+      actorDevice: device,
+      action: "detection.ingested",
+      entityType: "detection",
+      entityId: detection.id,
+      metadata: { externalEventId, plate, serverMatchCount: serverMatchEvents.length },
+    }, tx);
+    return { detection, serverMatchEvents, created: true } as const;
   });
 
+  if (result.detection.workstationId !== workstationId) {
+    return fail(c, 409, "externalEventId is already in use.");
+  }
+  if (!result.created) return ok(c, result.detection);
+
+  await wakeOutbox();
   return ok(
     c,
     {
-      ...detection,
-      serverMatches: serverMatchEvents,
-      isHit: serverMatchEvents.length > 0,
+      ...result.detection,
+      serverMatches: result.serverMatchEvents,
+      isHit: result.serverMatchEvents.length > 0,
     },
     201,
   );
@@ -172,7 +165,8 @@ ingestRoutes.post("/api/ingest/match-events", async (c) => {
   const externalEventId =
     typeof body.externalEventId === "string" ? body.externalEventId : "";
 
-  if (!device?.token.workstationId) {
+  const workstationId = device?.token.workstationId;
+  if (!workstationId) {
     return fail(c, 400, "Match ingest requires a workstation token.");
   }
 
@@ -180,49 +174,61 @@ ingestRoutes.post("/api/ingest/match-events", async (c) => {
     return fail(c, 400, "externalEventId is required.");
   }
 
-  const existing = await prisma.matchEvent.findUnique({
-    where: { externalEventId },
+  const detectionId = typeof body.detectionId === "string" ? body.detectionId : null;
+
+  const result = await prisma.$transaction(async (tx) => {
+    if (detectionId !== null) {
+      const detection = await tx.detection.findFirst({
+        where: { id: detectionId, workstationId },
+        select: { id: true },
+      });
+      if (!detection) return null;
+    }
+
+    const inserted = await tx.matchEvent.createMany({
+      skipDuplicates: true,
+      data: {
+        externalEventId,
+        detectionId,
+        workstationId,
+        hitlistEntryId: typeof body.hitlistEntryId === "string" ? body.hitlistEntryId : null,
+        alertStatus:
+          body.alertStatus === "ACKNOWLEDGED" ||
+          body.alertStatus === "ESCALATED" ||
+          body.alertStatus === "FALSE_POSITIVE" ||
+          body.alertStatus === "RESOLVED"
+            ? body.alertStatus
+            : "PENDING",
+        note: typeof body.note === "string" ? body.note : null,
+      },
+    });
+    const event = await tx.matchEvent.findUniqueOrThrow({ where: { externalEventId } });
+    if (!inserted.count) return { event, created: false };
+
+    await tx.outboxJob.create({
+      data: {
+        topic: "match-event.created",
+        aggregateType: "match_event",
+        aggregateId: event.id,
+        payload: body,
+      },
+    });
+    await writeAuditLog({
+      actorDevice: device,
+      action: "match-event.ingested",
+      entityType: "match_event",
+      entityId: event.id,
+      metadata: { externalEventId },
+    }, tx);
+    return { event, created: true };
   });
-  if (existing) {
-    return ok(c, existing);
+
+  if (!result) return fail(c, 404, "Detection not found.");
+  if (result.event.workstationId !== workstationId) {
+    return fail(c, 409, "externalEventId is already in use.");
   }
+  if (!result.created) return ok(c, result.event);
 
-  const matchEvent = await prisma.matchEvent.create({
-    data: {
-      externalEventId,
-      detectionId:
-        typeof body.detectionId === "string" ? body.detectionId : null,
-      workstationId: device.token.workstationId,
-      hitlistEntryId:
-        typeof body.hitlistEntryId === "string" ? body.hitlistEntryId : null,
-      alertStatus:
-        body.alertStatus === "ACKNOWLEDGED" ||
-        body.alertStatus === "ESCALATED" ||
-        body.alertStatus === "FALSE_POSITIVE" ||
-        body.alertStatus === "RESOLVED"
-          ? body.alertStatus
-          : "PENDING",
-      note: typeof body.note === "string" ? body.note : null,
-    },
-  });
-
-  await prisma.outboxJob.create({
-    data: {
-      topic: "match-event.created",
-      aggregateType: "match_event",
-      aggregateId: matchEvent.id,
-      payload: body,
-    },
-  });
-  await prisma.$executeRaw`SELECT pg_notify('outbox_new_job', 'trigger')`;
-
-  await writeAuditLog({
-    actorDevice: device,
-    action: "match-event.ingested",
-    entityType: "match_event",
-    entityId: matchEvent.id,
-    metadata: { externalEventId },
-  });
-
-  return ok(c, matchEvent, 201);
+  await wakeOutbox();
+  return ok(c, result.event, 201);
 });

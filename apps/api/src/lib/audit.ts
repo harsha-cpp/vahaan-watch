@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "./prisma.js";
 import type { DeviceContext, SessionUser } from "../types.js";
 
@@ -12,8 +13,11 @@ interface AuditInput {
   metadata?: Jsonish;
 }
 
-export async function writeAuditLog(input: AuditInput) {
-  await prisma.auditLog.create({
+export async function writeAuditLog(
+  input: AuditInput,
+  db: Pick<Prisma.TransactionClient, "auditLog"> = prisma,
+) {
+  await db.auditLog.create({
     data: {
       actorUserId: input.actorUser?.role === "device" ? null : input.actorUser?.id,
       actorDeviceType: input.actorDevice?.token.deviceType,

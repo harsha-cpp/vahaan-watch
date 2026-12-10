@@ -5,13 +5,17 @@ import type { AppBindings } from "../types.js";
 const { prismaMock, writeAuditLogMock } = vi.hoisted(() => ({
   prismaMock: {
     detection: {
-      findUnique: vi.fn(),
-      create: vi.fn(),
+      findUniqueOrThrow: vi.fn(),
+      createMany: vi.fn(),
+    },
+    hitlistEntry: {
+      findMany: vi.fn(),
     },
     outboxJob: {
       create: vi.fn(),
     },
     $executeRaw: vi.fn(),
+    $transaction: vi.fn(),
   },
   writeAuditLogMock: vi.fn(),
 }));
@@ -50,17 +54,20 @@ function createTestApp() {
 describe("POST /api/ingest/detections", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.$transaction.mockImplementation((work) => work(prismaMock));
   });
 
   it("stores detections with a null hitlist when no hitlistId is provided", async () => {
-    prismaMock.detection.findUnique.mockResolvedValue(null);
-    prismaMock.detection.create.mockResolvedValue({
+    prismaMock.detection.createMany.mockResolvedValue({ count: 1 });
+    prismaMock.detection.findUniqueOrThrow.mockResolvedValue({
       id: "detection-1",
+      workstationId: "workstation-1",
       externalEventId: "external-1",
       hitlistId: null,
       plate: "NOMATCH999",
       confidence: 0.78,
     });
+    prismaMock.hitlistEntry.findMany.mockResolvedValue([]);
     prismaMock.outboxJob.create.mockResolvedValue({ id: "outbox-1" });
     prismaMock.$executeRaw.mockResolvedValue(undefined);
     writeAuditLogMock.mockResolvedValue(undefined);
@@ -85,7 +92,8 @@ describe("POST /api/ingest/detections", () => {
 
     const json = await res.json();
     expect(json.success).toBe(true);
-    expect(prismaMock.detection.create).toHaveBeenCalledWith({
+    expect(prismaMock.detection.createMany).toHaveBeenCalledWith({
+      skipDuplicates: true,
       data: expect.objectContaining({
         externalEventId: "external-1",
         workstationId: "workstation-1",
@@ -105,6 +113,6 @@ describe("POST /api/ingest/detections", () => {
       action: "detection.ingested",
       entityType: "detection",
       entityId: "detection-1",
-    }));
+    }), prismaMock);
   });
 });

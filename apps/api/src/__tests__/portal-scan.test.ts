@@ -172,6 +172,62 @@ describe("workstation access", () => {
   });
 });
 
+describe("device ingest retries", () => {
+  it("creates one record and outbox job per event on concurrent submissions", async () => {
+    const issued = issueDeviceToken();
+    const deviceId = `test-ingest-${issued.tokenHash.slice(0, 12)}`;
+    const workstation = await prisma.workstation.create({
+      data: {
+        deviceId,
+        address: deviceId,
+        passwordHash: "",
+        name: "Ingest Test Workstation",
+        tokens: {
+          create: { label: "bootstrap", tokenHash: issued.tokenHash, deviceType: "WORKSTATION" },
+        },
+      },
+    });
+    const detectionExternalId = `${deviceId}-detection`;
+    const matchExternalId = `${deviceId}-match`;
+
+    async function submitTwice(path: string, body: object) {
+      const responses = await Promise.all([
+        req("POST", path, body, undefined, issued.rawToken),
+        req("POST", path, body, undefined, issued.rawToken),
+      ]);
+      expect(responses.map((res) => res.status).sort()).toEqual([200, 201]);
+      const [first, second] = await Promise.all(responses.map((res) => res.json()));
+      expect(first.data.id).toBe(second.data.id);
+      return first.data.id as string;
+    }
+
+    try {
+      const detectionId = await submitTwice("/api/ingest/detections", {
+        externalEventId: detectionExternalId,
+        occurredAt: new Date().toISOString(),
+        plate: "RETRYNOHIT",
+      });
+      const matchId = await submitTwice("/api/ingest/match-events", {
+        externalEventId: matchExternalId,
+        detectionId,
+      });
+      const jobs = await prisma.outboxJob.findMany({
+        where: { aggregateId: { in: [detectionId, matchId] } },
+        select: { topic: true },
+      });
+      expect(jobs.map((job) => job.topic).sort()).toEqual(["detection.created", "match-event.created"]);
+    } finally {
+      await prisma.outboxJob.deleteMany({
+        where: { OR: [detectionExternalId, matchExternalId].map((externalEventId) => ({
+          payload: { path: ["externalEventId"], equals: externalEventId },
+        })) },
+      });
+      await prisma.auditLog.deleteMany({ where: { actorDeviceId: deviceId } });
+      await prisma.workstation.delete({ where: { id: workstation.id } });
+    }
+  });
+});
+
 afterAll(async () => {
   if (detectionIds.length) {
     await prisma.outboxJob.deleteMany({

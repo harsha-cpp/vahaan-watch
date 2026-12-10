@@ -11,6 +11,7 @@ const JPEG_SOI = 0xff;
 const JPEG_SOF_MARKER = 0xd8;
 const JPEG_EOI_MARKER = 0xd9;
 const RESTART_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000];
+const MAX_JPEG_BYTES = 16 * 1024 * 1024;
 
 function ffmpegStreamArgs(source: string, fps: number): string[] {
   const isRtsp = source.startsWith("rtsp://") || source.startsWith("rtsps://");
@@ -34,9 +35,10 @@ export class CameraAdapter {
   private lastError: string | null = null;
   private processRestarts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
+  private frameDeadline: NodeJS.Timeout | null = null;
   private frameBuffer = Buffer.alloc(0);
   private latestFrame: CameraFrame | null = null;
-  private frameWaiters: Array<(f: CameraFrame) => void> = [];
+  private frameWaiters: Array<{ resolve: (frame: CameraFrame) => void; reject: (error: Error) => void }> = [];
   private onFrameHandler: FrameHandler | null = null;
 
   public constructor(config: CameraAdapterConfig = loadConfig()) {
@@ -55,17 +57,23 @@ export class CameraAdapter {
     this.started = false;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = null;
+    this.clearFrameDeadline();
     if (this.process && !this.process.killed) this.process.kill("SIGKILL");
     this.process = null;
     this.connected = false;
-    this.frameWaiters = [];
+    this.invalidateFrames(new Error("Camera adapter stopped."));
     logger.info("camera adapter stopped", { source: this.config.cameraSource });
   }
 
   public async grabFrame(): Promise<CameraFrame> {
-    if (this.latestFrame) return this.latestFrame;
-    return new Promise((resolve) => {
-      this.frameWaiters.push(resolve);
+    if (!this.started) throw new Error("Camera adapter is stopped.");
+    if (this.latestFrame) {
+      const frame = this.latestFrame;
+      this.latestFrame = null;
+      return frame;
+    }
+    return new Promise((resolve, reject) => {
+      this.frameWaiters.push({ resolve, reject });
     });
   }
 
@@ -88,6 +96,17 @@ export class CameraAdapter {
     return { component: "camera", status, message, lastCheckedAt: now.toISOString() };
   }
 
+  private invalidateFrames(error: Error): void {
+    this.latestFrame = null;
+    this.frameBuffer = Buffer.alloc(0);
+    for (const { reject } of this.frameWaiters.splice(0)) reject(error);
+  }
+
+  private clearFrameDeadline(): void {
+    if (this.frameDeadline) clearTimeout(this.frameDeadline);
+    this.frameDeadline = null;
+  }
+
   private spawn(restartCount: number): void {
     if (!this.started) return;
     const child = spawn("ffmpeg", ffmpegStreamArgs(this.config.cameraSource, this.config.cameraFps), {
@@ -96,53 +115,86 @@ export class CameraAdapter {
     this.process = child;
     this.frameBuffer = Buffer.alloc(0);
 
-    child.stdout.on("data", (chunk: Buffer) => this.handleData(chunk));
+    const setFrameDeadline = (configuredTimeoutMs: number) => {
+      this.clearFrameDeadline();
+      const timeoutMs = Math.max(configuredTimeoutMs, 3000 / Math.max(this.config.cameraFps, 1));
+      this.frameDeadline = setTimeout(() => {
+        if (this.process !== child) return;
+        this.lastError = "FFmpeg stopped delivering camera frames.";
+        this.connected = false;
+        this.invalidateFrames(new Error(this.lastError));
+        child.kill("SIGKILL");
+      }, timeoutMs);
+    };
+    setFrameDeadline(this.config.rtspConnectTimeoutMs);
+
+    let receivedFrame = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (this.process !== child || child.killed) return;
+      if (this.handleData(chunk)) {
+        if (!receivedFrame) {
+          setFrameDeadline(this.config.rtspReadTimeoutMs);
+          receivedFrame = true;
+        } else {
+          this.frameDeadline?.refresh();
+        }
+      }
+    });
     child.stderr.on("data", (chunk: Buffer) => {
       const msg = chunk.toString("utf8").trim();
       if (msg) logger.debug("ffmpeg stderr", { msg });
     });
     child.once("error", (err) => {
+      if (this.process !== child) return;
       this.lastError = err.message;
       this.connected = false;
+      this.invalidateFrames(err);
       logger.error("ffmpeg process error", { error: err.message });
     });
     child.once("close", (code) => {
-      if (!this.started) return;
+      if (!this.started || this.process !== child) return;
+      this.clearFrameDeadline();
       this.process = null;
       this.connected = false;
+      this.invalidateFrames(new Error(this.lastError ?? "FFmpeg camera stream closed."));
       this.processRestarts += 1;
-      const backoff = RESTART_BACKOFF_MS[Math.min(restartCount, RESTART_BACKOFF_MS.length - 1)];
+      const failures = receivedFrame ? 0 : restartCount;
+      const backoff = RESTART_BACKOFF_MS[Math.min(failures, RESTART_BACKOFF_MS.length - 1)];
       logger.warn("camera restarting", { code, restarts: this.processRestarts, backoffMs: backoff });
-      this.restartTimer = setTimeout(() => this.spawn(restartCount + 1), backoff);
+      this.restartTimer = setTimeout(() => this.spawn(failures + 1), backoff);
     });
 
     logger.debug("ffmpeg stream spawned", { source: this.config.cameraSource });
   }
 
-  private handleData(chunk: Buffer): void {
+  private handleData(chunk: Buffer): boolean {
     this.frameBuffer = Buffer.concat([this.frameBuffer, chunk]);
-    this.extractFrames();
+    return this.extractFrames();
   }
 
-  private extractFrames(): void {
+  private extractFrames(): boolean {
     // Scan for JPEG boundaries: SOI = FF D8, EOI = FF D9
     let start = -1;
+    let emitted = false;
     for (let i = 0; i < this.frameBuffer.length - 1; i++) {
       if (this.frameBuffer[i] === JPEG_SOI && this.frameBuffer[i + 1] === JPEG_SOF_MARKER) {
         start = i;
       }
       if (start !== -1 && this.frameBuffer[i] === JPEG_SOI && this.frameBuffer[i + 1] === JPEG_EOI_MARKER) {
-        const frameData = Buffer.from(this.frameBuffer.slice(start, i + 2));
+        const frameData = i + 2 - start <= MAX_JPEG_BYTES ? Buffer.from(this.frameBuffer.slice(start, i + 2)) : null;
         this.frameBuffer = Buffer.from(this.frameBuffer.slice(i + 2));
-        this.emitFrame(frameData);
+        if (frameData) {
+          this.emitFrame(frameData);
+          emitted = true;
+        }
         start = -1;
         i = -1; // restart scan on remaining buffer
       }
     }
-    // Trim buffer if no SOI found to prevent unbounded growth
-    if (start === -1 && this.frameBuffer.length > 1_000_000) {
-      this.frameBuffer = Buffer.alloc(0);
+    if (this.frameBuffer.length > MAX_JPEG_BYTES) {
+      this.frameBuffer = Buffer.from(this.frameBuffer.subarray(-1));
     }
+    return emitted;
   }
 
   private emitFrame(data: Buffer): void {
@@ -150,11 +202,11 @@ export class CameraAdapter {
     this.lastError = null;
     const frame: CameraFrame = { data, timestamp: new Date(), source: this.config.cameraSource };
     this.lastFrameAt = frame.timestamp;
-    this.latestFrame = frame;
-    // Resolve waiters
-    if (this.frameWaiters.length > 0) {
-      const waiters = this.frameWaiters.splice(0);
-      for (const w of waiters) w(frame);
+    const waiter = this.frameWaiters.shift();
+    if (waiter) {
+      waiter.resolve(frame);
+    } else {
+      this.latestFrame = frame;
     }
     // Push mode handler
     if (this.onFrameHandler) {

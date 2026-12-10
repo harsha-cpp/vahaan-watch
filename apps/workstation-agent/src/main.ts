@@ -664,14 +664,15 @@ export async function main(): Promise<void> {
 
       while (!shuttingDown) {
         try {
-          const frame = await camera.grabFrame();
-
           if (useCarmenCloud && !tabletBridge.isScanningActive()) {
             await sleep(loopDelayMs);
             continue;
           }
 
+          const frame = await camera.grabFrame();
+          if (shuttingDown || (useCarmenCloud && !tabletBridge.isScanningActive())) continue;
           const detections = await ocr.recognize(frame.data);
+          if (shuttingDown || (useCarmenCloud && !tabletBridge.isScanningActive())) continue;
 
           for (const result of detections) {
             processDetection(
@@ -691,6 +692,7 @@ export async function main(): Promise<void> {
             );
           }
         } catch (error) {
+          if (shuttingDown) break;
           logger.error("frame processing failed", {
             error: toErrorMessage(error),
           });

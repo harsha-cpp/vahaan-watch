@@ -2,6 +2,7 @@ import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import bcrypt from "bcryptjs";
 import { createApp } from "../app.js";
 import { prisma } from "../lib/prisma.js";
+import { issueDeviceToken } from "../utils/crypto.js";
 
 const app = createApp();
 
@@ -16,10 +17,12 @@ async function req(
   path: string,
   body?: unknown,
   cookie?: string,
+  deviceToken?: string,
 ): Promise<Response> {
   const headers: Record<string, string> = {};
   if (body) headers["Content-Type"] = "application/json";
   if (cookie) headers["Cookie"] = cookie;
+  if (deviceToken) headers["x-device-token"] = deviceToken;
 
   return app.request(
     new Request(`http://localhost${path}`, {
@@ -122,6 +125,51 @@ beforeAll(async () => {
 
   hitlistId = hitlist.id;
   versionId = hitlist.versions[0].id;
+});
+
+describe("workstation access", () => {
+  it("requires administrator access for workstation management", async () => {
+    expect((await req("PUT", "/api/workstations/missing", {})).status).toBe(401);
+    expect((await req("DELETE", "/api/workstations/missing", undefined, scannerCookie)).status).toBe(403);
+    expect((await req("PUT", "/api/workstations/missing", {}, adminCookie)).status).toBe(404);
+  });
+
+  it("limits device reads to its workstation and reserves details for operators", async () => {
+    const issued = issueDeviceToken();
+    const deviceId = `test-workstation-${issued.tokenHash.slice(0, 12)}`;
+    const workstation = await prisma.workstation.create({
+      data: {
+        deviceId,
+        address: deviceId,
+        passwordHash: "",
+        name: "Test Workstation",
+        tokens: {
+          create: { label: "tablet-pair", tokenHash: issued.tokenHash, deviceType: "WORKSTATION" },
+        },
+      },
+    });
+    const detection = await prisma.detection.create({
+      data: {
+        externalEventId: deviceId,
+        workstationId: workstation.id,
+        occurredAt: new Date(),
+        plate: "TESTACCESS",
+      },
+    });
+
+    try {
+      const list = await req("GET", "/api/detections", undefined, undefined, issued.rawToken);
+      expect(list.status).toBe(200);
+      expect((await list.json()).data.detections.map((row: { id: string }) => row.id)).toEqual([detection.id]);
+      expect((await req("GET", "/api/detections?workstationId=other", undefined, undefined, issued.rawToken)).status).toBe(403);
+      expect((await req("GET", `/api/workstations/${workstation.id}/stats`, undefined, undefined, issued.rawToken)).status).toBe(200);
+      expect((await req("GET", "/api/workstations/other/stats", undefined, undefined, issued.rawToken)).status).toBe(403);
+      expect((await req("GET", `/api/detections/${detection.id}`, undefined, undefined, issued.rawToken)).status).toBe(403);
+      expect((await req("GET", `/api/detections/${detection.id}`, undefined, adminCookie)).status).toBe(200);
+    } finally {
+      await prisma.workstation.delete({ where: { id: workstation.id } });
+    }
+  });
 });
 
 afterAll(async () => {

@@ -21,6 +21,9 @@ function parseIsoDate(value: string | undefined): Date | null | undefined {
 
 workstationStatsRoutes.get("/api/workstations/:workstationId/stats", async (c) => {
   const workstationId = c.req.param("workstationId");
+  if (c.get("user")?.role === "device" && c.get("device")?.token.workstationId !== workstationId) {
+    return fail(c, 403, "Device can only read its own workstation stats.");
+  }
 
   const workstation = await prisma.workstation.findUnique({
     where: { id: workstationId },
@@ -92,7 +95,14 @@ workstationStatsRoutes.get("/api/detections/:id", async (c) => {
 });
 
 workstationStatsRoutes.get("/api/detections", async (c) => {
-  const workstationId = c.req.query("workstationId")?.trim() || undefined;
+  let workstationId = c.req.query("workstationId")?.trim() || undefined;
+  if (c.get("user")?.role === "device") {
+    const deviceWorkstationId = c.get("device")?.token.workstationId;
+    if (!deviceWorkstationId || (workstationId && workstationId !== deviceWorkstationId)) {
+      return fail(c, 403, "Device can only read its own detections.");
+    }
+    workstationId = deviceWorkstationId;
+  }
   const plate = c.req.query("plate")?.trim() || undefined;
   const from = parseIsoDate(c.req.query("from"));
   const to = parseIsoDate(c.req.query("to"));

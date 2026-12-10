@@ -6,10 +6,12 @@ import { issueDeviceToken } from "../utils/crypto.js";
 import { computeEffectiveStatus } from "../utils/device-status.js";
 import { fail, ok } from "../utils/json.js";
 import { writeAuditLog } from "../lib/audit.js";
+import { requireRole } from "../middleware/session.js";
 
 export const workstationRoutes = new Hono<AppBindings>();
+const requireAdmin = requireRole("admin");
 
-workstationRoutes.post("/api/workstations", async (c) => {
+workstationRoutes.post("/api/workstations", requireAdmin, async (c) => {
   const body = await c.req.json();
   const address = typeof body.address === "string" ? body.address.trim() : "";
   const password = typeof body.password === "string" ? body.password : "";
@@ -69,7 +71,7 @@ workstationRoutes.post("/api/workstations", async (c) => {
   );
 });
 
-workstationRoutes.get("/api/workstations", async (c) => {
+workstationRoutes.get("/api/workstations", requireAdmin, async (c) => {
   const workstations = await prisma.workstation.findMany({
     orderBy: { createdAt: "desc" },
     include: {
@@ -100,7 +102,7 @@ workstationRoutes.get("/api/workstations", async (c) => {
   return ok(c, result);
 });
 
-workstationRoutes.put("/api/workstations/:id", async (c) => {
+workstationRoutes.put("/api/workstations/:id", requireAdmin, async (c) => {
   const id = c.req.param("id");
   const body = await c.req.json();
 
@@ -155,7 +157,7 @@ workstationRoutes.put("/api/workstations/:id", async (c) => {
   });
 });
 
-workstationRoutes.delete("/api/workstations/:id", async (c) => {
+workstationRoutes.delete("/api/workstations/:id", requireAdmin, async (c) => {
   const id = c.req.param("id");
 
   const ws = await prisma.workstation.findUnique({ where: { id } });

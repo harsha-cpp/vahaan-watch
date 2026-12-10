@@ -16,7 +16,6 @@ import { portalScanRoutes } from "./routes/portal-scan.js";
 import { workstationStatsRoutes } from "./routes/workstation-stats.js";
 import { workstationRoutes } from "./routes/workstations.js";
 import { sessionContext, requireRole, requireUser } from "./middleware/session.js";
-import { fail } from "./utils/json.js";
 import { requireDevice } from "./middleware/device-auth.js";
 import { securityHeaders, bodyLimit } from "./middleware/security.js";
 import { requestLogger } from "./middleware/request-logger.js";
@@ -68,24 +67,14 @@ export function createApp() {
   app.use("/api/match-events/*", requireUser, requireRole("admin", "operator"));
   app.route("/", matchEventRoutes);
 
-  app.use("/api/workstations/*/stats", requireUser, requireRole("admin", "operator"));
-  app.use("/api/detections", requireUser, requireRole("admin", "operator"));
-  app.use("/api/detections/*", requireUser, requireRole("admin", "operator"));
+  app.use("/api/workstations/:workstationId/stats", requireRole("admin", "operator", "device"));
+  app.use("/api/detections", requireUser, requireRole("admin", "operator", "device"));
+  app.use("/api/detections/:id", requireRole("admin", "operator"));
   app.use("/api/analytics/*", requireUser, requireRole("admin", "operator"));
   app.route("/", workstationStatsRoutes);
 
   app.use("/api/workstations/auth", authRateLimit);
   app.use("/api/workstations/tablet-pair", authRateLimit);
-  app.use("/api/workstations", async (c, next) => {
-    const path = c.req.path;
-    if (path === "/api/workstations/auth" || path === "/api/workstations/tablet-pair" || path.endsWith("/stats")) {
-      return next();
-    }
-    const user = c.get("user");
-    if (!user) return fail(c, 401, "Authentication required.");
-    if (user.role !== "admin") return fail(c, 403, "Insufficient role for this action.");
-    await next();
-  });
   app.route("/", workstationRoutes);
 
   app.use("/api/portal/scan", requireUser, requireRole("admin", "operator", "scanner"));

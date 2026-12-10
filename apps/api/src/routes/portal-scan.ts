@@ -7,6 +7,7 @@ import { fail, ok } from "../utils/json.js";
 import { parseOptionalDateInput } from "../utils/date.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { createLogger } from "../lib/logger.js";
+import { findEligibleHitlistEntries } from "../lib/hitlist-matching.js";
 
 const logger = createLogger("portal-scan");
 
@@ -85,23 +86,12 @@ portalScanRoutes.post("/api/portal/scan", async (c) => {
     },
   });
 
-  const matchingEntries = await prisma.hitlistEntry.findMany({
-    where: {
-      plateNormalized: normalizedPlate,
-      status: "active",
-      hitlistVersion: {
-        hitlist: { status: "ACTIVE" },
-      },
-    },
-    select: {
-      id: true,
-      plateOriginal: true,
-      priority: true,
-      reasonSummary: true,
-      caseReference: true,
-      sourceAgency: true,
-    },
-  });
+  const matchingEntries = await findEligibleHitlistEntries(
+    prisma,
+    normalizedPlate,
+    occurredAt ?? now,
+    workstationAddress ? workstationId : undefined,
+  );
 
   const matchEvents = [];
 

@@ -347,17 +347,33 @@ export class DbClient {
       .run(entry);
   }
 
-  public findMatchingEntries(plateNormalized: string): LocalHitlistEntry[] {
+  public findMatchingEntries(plateNormalized: string, occurredAt = new Date().toISOString()): LocalHitlistEntry[] {
     return this.db
       .prepare(
         `
           SELECT *
           FROM local_hitlist_entries
           WHERE plateNormalized = ?
+            AND status = 'active'
+            AND (validFrom IS NULL OR validFrom <= ?)
+            AND (validUntil IS NULL OR validUntil >= ?)
           ORDER BY priority DESC, syncedAt DESC
         `,
       )
-      .all(plateNormalized) as LocalHitlistEntry[];
+      .all(plateNormalized, occurredAt, occurredAt) as LocalHitlistEntry[];
+  }
+
+  public pruneHitlistMirror(activeIds: ReadonlySet<string>, cursors: Record<string, number>): void {
+    const prune = this.db.transaction(() => {
+      const cached = this.db
+        .prepare("SELECT DISTINCT hitlistId FROM local_hitlist_entries")
+        .all() as Array<{ hitlistId: string }>;
+      for (const { hitlistId } of cached) {
+        if (!activeIds.has(hitlistId)) this.clearHitlistEntries(hitlistId);
+      }
+      this.setSyncCursor("HITLIST", JSON.stringify(cursors));
+    });
+    prune();
   }
 
   public clearHitlistEntries(hitlistId: string): number {

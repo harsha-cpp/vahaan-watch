@@ -39,9 +39,9 @@ export class PlateMatcher {
     private readonly fuzzyMatchEnabled: boolean = false,
   ) {}
 
-  public match(plateNormalized: string): MatchResult {
+  public match(plateNormalized: string, occurredAt?: string): MatchResult {
     const normalizedPlate = PlateMatcher.normalizePlate(plateNormalized);
-    const entries = normalizedPlate ? this.db.findMatchingEntries(normalizedPlate) : [];
+    const entries = normalizedPlate ? this.db.findMatchingEntries(normalizedPlate, occurredAt) : [];
 
     if (entries.length > 0) {
       const result: MatchResult = {
@@ -56,7 +56,7 @@ export class PlateMatcher {
     if (this.fuzzyMatchEnabled && normalizedPlate) {
       const variants = generateFuzzyVariants(normalizedPlate);
       for (const variant of variants) {
-        const variantEntries = this.db.findMatchingEntries(variant);
+        const variantEntries = this.db.findMatchingEntries(variant, occurredAt);
         if (variantEntries.length > 0) {
           logger.debug("fuzzy plate match", { normalizedPlate, variant, entryCount: variantEntries.length });
           return {

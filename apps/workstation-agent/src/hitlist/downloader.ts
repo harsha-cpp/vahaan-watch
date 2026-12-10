@@ -23,6 +23,16 @@ export class HitlistDownloader {
     private readonly db: DbClient,
   ) {}
 
+  public async syncAssigned(): Promise<HitlistSyncSummary> {
+    const { hitlists } = await this.api.getAssignedHitlists();
+    const activeIds = new Set(hitlists.filter((hitlist) => hitlist.status === "ACTIVE").map((hitlist) => hitlist.hitlistId));
+    const cursors = Object.fromEntries(
+      Object.entries(this.readCursorState()).filter(([id]) => activeIds.has(id)),
+    );
+    this.db.pruneHitlistMirror(activeIds, cursors);
+    return this.syncAll([...activeIds]);
+  }
+
   public async syncAll(hitlistIds: string[]): Promise<HitlistSyncSummary> {
     const summary: HitlistSyncSummary = {
       synced: 0,

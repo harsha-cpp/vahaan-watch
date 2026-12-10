@@ -47,20 +47,21 @@ syncRoutes.get("/api/sync/hitlists", async (c) => {
 });
 
 syncRoutes.get("/api/sync/hitlists/:hitlistId", async (c) => {
+  const workstationId = c.get("device")?.token.workstationId;
+  if (!workstationId) {
+    return fail(c, 403, "Only workstation devices can sync hitlists.");
+  }
+
   const hitlistId = c.req.param("hitlistId");
   const sinceVersion = Number(c.req.query("sinceVersion") ?? "0");
 
-  const hitlist = await prisma.hitlist.findUnique({
-    where: { id: hitlistId },
-    include: {
-      versions: {
-        where: {
-          versionNumber: {
-            equals: sinceVersion < 0 ? 0 : undefined,
-          },
-        },
-      },
+  const hitlist = await prisma.hitlist.findFirst({
+    where: {
+      id: hitlistId,
+      status: "ACTIVE",
+      assignments: { some: { workstationId } },
     },
+    select: { currentVersionNumber: true },
   });
 
   if (!hitlist) {

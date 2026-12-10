@@ -91,10 +91,15 @@ beforeAll(async () => {
     data: {
       name: "__test_portal_scan__",
       status: "ACTIVE",
-      currentVersionNumber: 1,
+      currentVersionNumber: 2,
       versions: {
-        create: {
+        create: [{
           versionNumber: 1,
+          entries: {
+            create: [{ plateOriginal: "TEST-123", plateNormalized: "TEST123" }],
+          },
+        }, {
+          versionNumber: 2,
           entries: {
             create: [
               {
@@ -115,9 +120,14 @@ beforeAll(async () => {
                 caseReference: "CASE-002",
                 sourceAgency: "Integration Test PD",
               },
+              {
+                plateOriginal: "EXPIRED123",
+                plateNormalized: "EXPIRED123",
+                validUntil: new Date("2026-04-01T00:00:00.000Z"),
+              },
             ],
           },
-        },
+        }],
       },
     },
     include: { versions: true },
@@ -166,6 +176,12 @@ describe("workstation access", () => {
       expect((await req("GET", "/api/workstations/other/stats", undefined, undefined, issued.rawToken)).status).toBe(403);
       expect((await req("GET", `/api/detections/${detection.id}`, undefined, undefined, issued.rawToken)).status).toBe(403);
       expect((await req("GET", `/api/detections/${detection.id}`, undefined, adminCookie)).status).toBe(200);
+      const snapshotPath = `/api/sync/hitlists/${hitlistId}`;
+      expect((await req("GET", snapshotPath, undefined, undefined, issued.rawToken)).status).toBe(404);
+      await prisma.hitlistAssignment.create({ data: { hitlistId, workstationId: workstation.id } });
+      const snapshot = await req("GET", snapshotPath, undefined, undefined, issued.rawToken);
+      expect(snapshot.status).toBe(200);
+      expect((await snapshot.json()).data.version.versionNumber).toBe(2);
     } finally {
       await prisma.workstation.delete({ where: { id: workstation.id } });
     }
@@ -299,7 +315,7 @@ describe("POST /api/portal/scan", () => {
 
     const json = await res.json();
     expect(json.data.isHit).toBe(true);
-    expect(json.data.matchCount).toBeGreaterThanOrEqual(1);
+    expect(json.data.matchCount).toBe(1);
 
     const match = json.data.matches[0];
     expect(match.alertStatus).toBe("PENDING");
@@ -312,6 +328,19 @@ describe("POST /api/portal/scan", () => {
     expect(json.data.detection.confidence).toBe(0.95);
 
     detectionIds.push(json.data.detection.id);
+  });
+
+  it("excludes entries that expired before the capture", async () => {
+    const res = await req(
+      "POST",
+      "/api/portal/scan",
+      { plate: "EXPIRED123", occurredAt: "2026-04-02T00:00:00.000Z" },
+      adminCookie,
+    );
+    expect(res.status).toBe(201);
+    const { data } = await res.json();
+    detectionIds.push(data.detection.id);
+    expect(data.matches).toEqual([]);
   });
 
   it("scan creates Detection and OutboxJob in DB", async () => {

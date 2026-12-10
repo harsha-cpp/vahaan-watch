@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { PlateMatcher } from "../detection/matcher.js";
-import type { DbClient } from "../db/client.js";
+import { DbClient } from "../db/client.js";
+import { HitlistDownloader } from "../hitlist/downloader.js";
+import type { CentralApiClient } from "../api/client.js";
 import type { LocalHitlistEntry } from "../types.js";
 
 function createEntry(overrides: Partial<LocalHitlistEntry> = {}): LocalHitlistEntry {
@@ -25,6 +27,49 @@ function createEntry(overrides: Partial<LocalHitlistEntry> = {}): LocalHitlistEn
 }
 
 describe("PlateMatcher", () => {
+  it("only returns active entries valid at capture time", () => {
+    const db = new DbClient(":memory:");
+    try {
+      const now = "2026-04-02T00:00:00.000Z";
+      db.replaceHitlistEntries("hitlist-1", [
+        createEntry({ id: "eligible", validFrom: now, validUntil: now }),
+        createEntry({ id: "expired", validUntil: "2026-04-01T00:00:00.000Z" }),
+        createEntry({ id: "future", validFrom: "2026-04-03T00:00:00.000Z" }),
+        createEntry({ id: "inactive", status: "inactive" }),
+      ], now);
+      const result = new PlateMatcher(db).match("KA 01 AB 1234", now);
+      expect(result.entries.map(({ id }) => id)).toEqual(["eligible"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("prunes revoked assignments only after a successful refresh", async () => {
+    const db = new DbClient(":memory:");
+    let online = false;
+    const api = {
+      async getAssignedHitlists() {
+        if (!online) throw new Error("offline");
+        return { hitlists: [] };
+      },
+    } as unknown as CentralApiClient;
+
+    try {
+      const now = "2026-04-02T00:00:00.000Z";
+      db.replaceHitlistEntries("hitlist-1", [createEntry()], now);
+      db.setSyncCursor("HITLIST", JSON.stringify({ "hitlist-1": 1 }));
+      const downloader = new HitlistDownloader(api, db);
+      await expect(downloader.syncAssigned()).rejects.toThrow("offline");
+      expect(db.findMatchingEntries("KA01AB1234", now)).toHaveLength(1);
+      online = true;
+      await downloader.syncAssigned();
+      expect(db.findMatchingEntries("KA01AB1234", now)).toEqual([]);
+      expect(db.getSyncCursor("HITLIST")?.cursor).toBe("{}");
+    } finally {
+      db.close();
+    }
+  });
+
   it("normalizes plates consistently", () => {
     expect(PlateMatcher.normalizePlate("ka 01-ab.1234")).toBe("KA01AB1234");
     expect(PlateMatcher.normalizePlate(" test 123 ")).toBe("TEST123");

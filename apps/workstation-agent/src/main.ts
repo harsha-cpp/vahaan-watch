@@ -379,20 +379,6 @@ class Alerter {
   }
 }
 
-async function fetchAssignedHitlistIds(
-  api: CentralApiClient,
-): Promise<string[]> {
-  try {
-    const resp = await api.getAssignedHitlists();
-    return resp.hitlists.map((h) => h.hitlistId);
-  } catch (error) {
-    logger.warn("failed to fetch assigned hitlists, using empty list", {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return [];
-  }
-}
-
 export async function main(): Promise<void> {
   const config = loadConfig();
   setLogLevel(isLogLevel(config.logLevel) ? config.logLevel : "info");
@@ -512,7 +498,7 @@ export async function main(): Promise<void> {
     const normalizedPlate = normalizePlate(plate);
     if (!normalizedPlate) return;
 
-    const match = plateMatcher.match(plate);
+    const match = plateMatcher.match(plate, occurredAt);
     let snapshotPath: string | null = null;
 
     if (match.matched && frameData && runtimeModules) {
@@ -571,7 +557,9 @@ export async function main(): Promise<void> {
 
   try {
     await tabletBridge.start();
-    await hitlistDownloader.syncAll(await fetchAssignedHitlistIds(api));
+    await runSerialized("hitlist", "hitlist sync", async () => {
+      await hitlistDownloader.syncAssigned();
+    });
 
     await runSerialized("heartbeat", "heartbeat", async () => {
       await heartbeatService.sendHeartbeat();
@@ -584,7 +572,7 @@ export async function main(): Promise<void> {
     timerHandles.push(
       setInterval(() => {
         void runSerialized("hitlist", "hitlist sync", async () => {
-          await hitlistDownloader.syncAll(await fetchAssignedHitlistIds(api));
+          await hitlistDownloader.syncAssigned();
         });
       }, config.hitlistSyncIntervalMs),
     );
